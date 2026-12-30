@@ -11,6 +11,7 @@ package subscribe
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -35,13 +36,18 @@ type Node struct {
 	Password   string `json:"password"`
 	Transport  string `json:"transport"`   // "udp" (default), "faketcp", or "faketcp-auto"
 	Obfs       bool   `json:"obfs"`        // outer obfuscation on
-	ObfsPrefix string `json:"obfs_prefix"` // "tls" / "none"
-	SNI        string `json:"sni"`         // the server name the look asks for
+	ObfsPrefix string `json:"obfs_prefix"` // "tls": it is on; "none": off
+	SNI        string `json:"sni"`         // the server name the look asks for; "": the client chooses
 	Look       string `json:"look"`        // "", "quic" (over UDP) or "tls" (under TCP headers): the browser's handshake a session opens as, in the obfuscation's place
+	// Hello is "browser" where the server takes the look's hello as a browser makes it, one later
+	// than 312.25: nothing else then has to be sent to find that out.
+	Hello string `json:"hello,omitempty"`
 	// Also is further ways to the server, by commas: an address of its own,
 	// an IPv6 one beside its IPv4 one say, or HOST:PORT of what forwards to
 	// it. The session's paths are tried on them too.
 	Also string `json:"also,omitempty"`
+	// Ports is the server's UDP ports that the session goes to, by commas, and no others, whichever Server names.
+	Ports string `json:"ports,omitempty"`
 	// Via is the password of a chain of relays that carries the session: Server
 	// is then its first relay, and the session under Password is with the server
 	// at its end. Transport, obfuscation and look are the first hop's.
@@ -52,25 +58,26 @@ type Node struct {
 	IP string `json:"ip,omitempty"`
 }
 
-// ParseURI parses one tsubasa:// share-link.
+// ParseURI parses one tsubasa:// share-link. Its errors do not quote the link, which has the
+// password in it: they are logged, and logs are sent to others.
 func ParseURI(s string) (Node, error) {
 	u, err := url.Parse(strings.TrimSpace(s))
 	if err != nil {
-		return Node{}, err
+		return Node{}, errors.New("subscribe: the link does not parse")
 	}
 	if u.Scheme != "tsubasa" {
 		return Node{}, fmt.Errorf("subscribe: not a tsubasa:// URI (%q)", u.Scheme)
 	}
 	if u.Host == "" {
-		return Node{}, fmt.Errorf("subscribe: missing host in %q", s)
+		return Node{}, errors.New("subscribe: the link has no host")
 	}
 	host, port, err := net.SplitHostPort(u.Host)
 	if err != nil || host == "" {
-		return Node{}, fmt.Errorf("subscribe: server must be host:port in %q", s)
+		return Node{}, errors.New("subscribe: the link's server is not host:port")
 	}
 	pn, err := strconv.Atoi(port)
 	if err != nil || pn <= 0 || pn > 0xFFFF {
-		return Node{}, fmt.Errorf("subscribe: bad port %q in %q", port, s)
+		return Node{}, fmt.Errorf("subscribe: bad port %q", port)
 	}
 	q := u.Query()
 	n := Node{
@@ -80,9 +87,11 @@ func ParseURI(s string) (Node, error) {
 		ObfsPrefix: strings.ToLower(q.Get("obfs")),
 		SNI:        q.Get("sni"),
 		Look:       strings.ToLower(q.Get("look")),
+		Hello:      strings.ToLower(q.Get("hello")),
 		Via:        q.Get("via"),
 		IP:         q.Get("ip"),
 		Also:       q.Get("also"),
+		Ports:      q.Get("ports"),
 	}
 	if u.User != nil {
 		n.Password = u.User.Username()
@@ -114,6 +123,14 @@ func ParseURI(s string) (Node, error) {
 			return Node{}, fmt.Errorf("subscribe: also is further ways over UDP to a server itself: not for transport=%s, nor beside via", n.Transport)
 		}
 	}
+	if n.Ports != "" {
+		if _, err := ParsePorts(strings.Split(n.Ports, ",")); err != nil {
+			return Node{}, fmt.Errorf("subscribe: ports=%v", err)
+		}
+		if n.Transport != "udp" && n.Transport != "faketcp-auto" || n.Via != "" {
+			return Node{}, fmt.Errorf("subscribe: ports is a server's own over UDP: not for transport=%s, nor beside via", n.Transport)
+		}
+	}
 	switch n.ObfsPrefix {
 	case "", "none", "tls":
 	default:
@@ -129,8 +146,6 @@ func ParseURI(s string) (Node, error) {
 		// meant would dial the wrong thing.
 		transports := map[string][]string{"quic": {"udp", "faketcp-auto"}, "tls": {"faketcp"}}[n.Look]
 		switch {
-		case n.SNI == "":
-			return Node{}, fmt.Errorf("subscribe: look=%s needs sni, the server name to ask for", n.Look)
 		case !slices.Contains(transports, n.Transport):
 			return Node{}, fmt.Errorf("subscribe: look=%s is for the transports %v, not %q", n.Look, transports, n.Transport)
 		case n.Obfs:
@@ -144,6 +159,23 @@ func ParseURI(s string) (Node, error) {
 	}
 	return n, nil
 }
+
+// ParsePorts reads the ports of a server that a client goes to alone (Node.Ports).
+func ParsePorts(list []string) (ports []uint16, err error) {
+	for _, one := range list {
+		p, err := strconv.ParseUint(strings.TrimSpace(one), 10, 16)
+		if err != nil || p == 0 || slices.Contains(ports, uint16(p)) {
+			return nil, fmt.Errorf("%q: ports are 1 to 65535, each once", one)
+		}
+		ports = append(ports, uint16(p))
+	}
+	if len(ports) > portsMost {
+		return nil, fmt.Errorf("%d ports: %d at the most, for each has a flow of its own", len(ports), portsMost)
+	}
+	return ports, nil
+}
+
+const portsMost = 8
 
 // Ways is Also, taken apart; port 0 is the server's own ports.
 func (n Node) Ways() []netip.AddrPort {
@@ -181,6 +213,9 @@ func (n Node) URI() string {
 	if n.Look != "" {
 		q.Set("look", n.Look)
 	}
+	if n.Hello != "" {
+		q.Set("hello", n.Hello)
+	}
 	if n.Via != "" {
 		q.Set("via", n.Via)
 	}
@@ -189,6 +224,9 @@ func (n Node) URI() string {
 	}
 	if n.Also != "" {
 		q.Set("also", n.Also)
+	}
+	if n.Ports != "" {
+		q.Set("ports", n.Ports)
 	}
 	u.RawQuery = q.Encode()
 	return u.String()
@@ -222,18 +260,22 @@ func ParseSubscription(body []byte) ([]Node, error) {
 	return nodes, nil
 }
 
-// Fetch downloads a subscription URL and parses it.
+// Fetch downloads a subscription URL and parses it. Its errors do not quote the address: who has
+// that has the subscription.
 func Fetch(ctx context.Context, subURL string) ([]Node, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, subURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("subscribe: the address does not parse")
 	}
 	req.Header.Set("User-Agent", "yamabiko")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, err
+		if quotes := (*url.Error)(nil); errors.As(err, &quotes) {
+			err = quotes.Err
+		}
+		return nil, fmt.Errorf("subscribe: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
